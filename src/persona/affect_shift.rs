@@ -1,0 +1,122 @@
+use serde::Serialize;
+
+use crate::core::context::Context;
+use crate::tools::ToolContext;
+
+/// Largest move one message may make on each PAD axis. The server refuses
+/// anything beyond it, so a shift is clamped to it here.
+pub const MAX_AFFECT_SHIFT: f64 = 0.3;
+
+/// The agent's own mood shift for one reply, decided in the same model call as
+/// the reply itself.
+///
+/// A tool records it with [`AffectShift::record`], or a host sets it on the
+/// [`Context`]; [`EpisodeReplyIngestStage`](crate::episode::EpisodeReplyIngestStage)
+/// sends the turn's total with the reply, and the server adds it to the agent's
+/// mood toward the conversation's counterpart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct AffectShift {
+    pub pleasure: f64,
+    pub arousal: f64,
+    pub dominance: f64,
+}
+
+impl AffectShift {
+    /// A shift clamped to ±[`MAX_AFFECT_SHIFT`] per axis; a non-finite axis is 0.
+    pub fn new(pleasure: f64, arousal: f64, dominance: f64) -> Self {
+        let bound = |v: f64| {
+            if v.is_finite() {
+                v.clamp(-MAX_AFFECT_SHIFT, MAX_AFFECT_SHIFT)
+            } else {
+                0.0
+            }
+        };
+        Self {
+            pleasure: bound(pleasure),
+            arousal: bound(arousal),
+            dominance: bound(dominance),
+        }
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.pleasure == 0.0 && self.arousal == 0.0 && self.dominance == 0.0
+    }
+
+    /// Add this shift to the turn's total kept in the tool context, clamped again.
+    pub fn record(self, ctx: &ToolContext) {
+        let total = ctx.get::<Self>().unwrap_or_default();
+        ctx.set(Self::new(
+            total.pleasure + self.pleasure,
+            total.arousal + self.arousal,
+            total.dominance + self.dominance,
+        ));
+    }
+
+    /// The turn's shift: one the host set on the context, else the total tools
+    /// recorded. `None` when nothing moved.
+    pub fn of_turn(ctx: &Context) -> Option<Self> {
+        ctx.get_run::<Self>()
+            .copied()
+            .or_else(|| {
+                ctx.get_run::<ToolContext>()
+                    .and_then(ToolContext::get::<Self>)
+            })
+            .filter(|shift| !shift.is_zero())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AgentConfig;
+    use crate::models::Message;
+    use std::sync::Arc;
+
+    #[test]
+    fn new_clamps_each_axis_and_zeroes_what_is_not_a_number() {
+        let shift = AffectShift::new(0.5, -0.9, f64::NAN);
+        assert_eq!(shift, AffectShift::new(0.3, -0.3, 0.0));
+        assert_eq!(AffectShift::new(f64::INFINITY, 0.1, 0.0).pleasure, 0.0);
+    }
+
+    #[test]
+    fn recorded_shifts_add_up_within_the_bound() {
+        let tc = ToolContext::default();
+        AffectShift::new(0.2, 0.0, 0.1).record(&tc);
+        AffectShift::new(0.2, -0.1, 0.0).record(&tc);
+        assert_eq!(
+            tc.get::<AffectShift>(),
+            Some(AffectShift::new(0.3, -0.1, 0.1))
+        );
+    }
+
+    #[test]
+    fn the_turn_shift_comes_from_the_host_first_then_the_tools() {
+        let mut ctx = Context::new(
+            Arc::new(Message::new("hi", "user-1", "space-1")),
+            Arc::new(AgentConfig::default()),
+        );
+        assert_eq!(AffectShift::of_turn(&ctx), None);
+
+        let tc = ToolContext::default();
+        ctx.set(tc.clone());
+        AffectShift::new(0.1, 0.0, 0.0).record(&tc);
+        assert_eq!(
+            AffectShift::of_turn(&ctx),
+            Some(AffectShift::new(0.1, 0.0, 0.0))
+        );
+
+        ctx.set(AffectShift::new(0.0, 0.2, 0.0));
+        assert_eq!(
+            AffectShift::of_turn(&ctx),
+            Some(AffectShift::new(0.0, 0.2, 0.0))
+        );
+
+        ctx.set(AffectShift::default());
+        assert_eq!(
+            AffectShift::of_turn(&ctx),
+            None,
+            "a zero shift moves nothing"
+        );
+    }
+}

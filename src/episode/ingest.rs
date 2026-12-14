@@ -14,7 +14,7 @@ use crate::error::{MindroidError, Result};
 use crate::models::ChannelType;
 use crate::models::CredentialKind;
 use crate::models::Message;
-use crate::persona::{RuntimeAffectSnapshot, RuntimeStateEnvelope};
+use crate::persona::{AffectShift, RuntimeAffectSnapshot, RuntimeStateEnvelope};
 use crate::pipeline::PipelineStage;
 
 /// Shared HTTP client for the episode-ingest endpoint.
@@ -57,23 +57,67 @@ impl EpisodeClient {
     }
 
     fn process_url(&self) -> Result<reqwest::Url> {
+        match self.credential_kind {
+            CredentialKind::ServiceUser => self.url(&["v1", "episodes", "process"]),
+            CredentialKind::EndUser => self.url(&["v1", "end-user", "episodes", "process"]),
+        }
+    }
+
+    fn url(&self, path: &[&str]) -> Result<reqwest::Url> {
         let mut u = reqwest::Url::parse(&self.base_url).map_err(|e| MindroidError::Api {
             message: format!("invalid base_url: {e}"),
             status_code: None,
         })?;
-        {
-            let mut segments = u.path_segments_mut().map_err(|_| MindroidError::Api {
+        u.path_segments_mut()
+            .map_err(|_| MindroidError::Api {
                 message: "base_url cannot be a base URL".to_string(),
                 status_code: None,
-            })?;
-            match self.credential_kind {
-                CredentialKind::ServiceUser => segments.extend(&["v1", "episodes", "process"]),
-                CredentialKind::EndUser => {
-                    segments.extend(&["v1", "end-user", "episodes", "process"])
-                }
-            };
-        }
+            })?
+            .extend(path);
         Ok(u)
+    }
+
+    /// The agent's mood toward the space's other participant (its own in a
+    /// group), as `GET /v1/end-user/mood` reports it. Only the end-user route
+    /// exists, so a service-user client reads none.
+    async fn mood(
+        &self,
+        magickspace_id: &str,
+        is_group: bool,
+    ) -> Result<Option<RuntimeStateEnvelope>> {
+        if self.credential_kind != CredentialKind::EndUser {
+            return Ok(None);
+        }
+        crate::core::net::require_secure_url(
+            &self.base_url,
+            self.allow_insecure,
+            "episodes.allow_insecure",
+        )?;
+        let mut url = self.url(&["v1", "end-user", "mood"])?;
+        url.query_pairs_mut()
+            .append_pair("magickspace_id", magickspace_id)
+            .append_pair("is_group", if is_group { "true" } else { "false" });
+        let headers = crate::auth::build_auth_header_map(self.identity.as_ref()).await?;
+        let resp = self
+            .http
+            .get(url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| MindroidError::Api {
+                message: e.to_string(),
+                status_code: None,
+            })?;
+        let status = resp.status();
+        crate::core::net::note_auth_status(self.identity.as_ref(), status);
+        if !status.is_success() {
+            let text = crate::core::net::error_excerpt(&resp.text().await.unwrap_or_default());
+            return Err(MindroidError::Api {
+                message: format!("mood read failed: {text}"),
+                status_code: Some(status.as_u16()),
+            });
+        }
+        Ok(read_runtime_state(resp).await)
     }
 
     /// Send one message to the ingest endpoint.
@@ -107,6 +151,7 @@ impl EpisodeClient {
             display_name: msg.display_name,
             is_group: msg.is_group,
             skip_persona: self.skip_persona,
+            affect_shift: msg.affect_shift,
         };
 
         let resp = self
@@ -131,38 +176,42 @@ impl EpisodeClient {
             });
         }
         // The write has succeeded by now; what follows only adds affect state.
-        // The response is a few hundred bytes, so anything large is not ours.
-        if resp
-            .content_length()
-            .is_some_and(|len| len > MAX_RESPONSE_BYTES)
-        {
-            warn!("EpisodeClient: ingest response too large to carry runtime state; ignoring it");
-            return Ok(None);
+        Ok(read_runtime_state(resp).await)
+    }
+}
+
+/// The `runtime_state` a 2xx carries, if any. Never an error: the request has
+/// already succeeded, and what is read here only adds affect state.
+async fn read_runtime_state(resp: reqwest::Response) -> Option<RuntimeStateEnvelope> {
+    // The response is a few hundred bytes, so anything large is not ours.
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_RESPONSE_BYTES)
+    {
+        warn!("EpisodeClient: response too large to carry runtime state; ignoring it");
+        return None;
+    }
+    let body = match read_capped(resp, MAX_RESPONSE_BYTES).await {
+        Ok(Some(body)) => body,
+        Ok(None) => {
+            warn!("EpisodeClient: response too large to carry runtime state; ignoring it");
+            return None;
         }
-        let body = match read_capped(resp, MAX_RESPONSE_BYTES).await {
-            Ok(Some(body)) => body,
-            Ok(None) => {
-                warn!(
-                    "EpisodeClient: ingest response too large to carry runtime state; ignoring it"
-                );
-                return Ok(None);
-            }
-            Err(e) => {
-                warn!("EpisodeClient: ingest succeeded but its response could not be read: {e}");
-                return Ok(None);
-            }
-        };
-        // An older Bifrost answered with an empty 2xx.
-        if body.iter().all(u8::is_ascii_whitespace) {
-            return Ok(None);
+        Err(e) => {
+            warn!("EpisodeClient: request succeeded but its response could not be read: {e}");
+            return None;
         }
-        match serde_json::from_slice::<ProcessEpisodeResponse>(&body) {
-            Ok(response) => Ok(response.runtime_state),
-            Err(e) => {
-                let text = crate::core::net::error_excerpt(&e.to_string());
-                warn!("EpisodeClient: ingest succeeded but its response was not decodable: {text}");
-                Ok(None)
-            }
+    };
+    // An older Bifrost answered with an empty 2xx.
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return None;
+    }
+    match serde_json::from_slice::<RuntimeStateResponse>(&body) {
+        Ok(response) => response.runtime_state,
+        Err(e) => {
+            let text = crate::core::net::error_excerpt(&e.to_string());
+            warn!("EpisodeClient: request succeeded but its response was not decodable: {text}");
+            None
         }
     }
 }
@@ -197,6 +246,13 @@ struct RuntimeStateKey {
 }
 
 impl RuntimeStateKey {
+    fn new(agent_id: &str, sender_id: &str) -> Self {
+        Self {
+            agent_id: agent_id.to_string(),
+            sender_id: Some(sender_id.to_string()),
+        }
+    }
+
     fn sender(ctx: &Context) -> Self {
         Self {
             agent_id: ctx.agent_config.agent_id.clone(),
@@ -295,6 +351,7 @@ struct EpisodeMessage<'a> {
     message_id: &'a str,
     display_name: Option<&'a str>,
     is_group: bool,
+    affect_shift: Option<AffectShift>,
 }
 
 /// Pipeline stage that ingests **inbound** messages into episodic memory.
@@ -397,6 +454,41 @@ impl EpisodeIngestStage {
             None => debug!("EpisodeIngestStage: no runtime affect state to apply"),
         }
     }
+
+    /// Read the agent's mood toward `sender_id` in this space where a session
+    /// starts, before any message has been ingested, and hold it like one an
+    /// ingest returned. End-user credentials only; best-effort, so a failure
+    /// reads as no mood.
+    pub async fn load_mood(
+        &self,
+        agent_id: &str,
+        sender_id: &str,
+        magickspace_id: &str,
+        is_group: bool,
+    ) -> Option<RuntimeAffectSnapshot> {
+        match self.client.mood(magickspace_id, is_group).await {
+            Ok(Some(state)) => {
+                let key = RuntimeStateKey::new(agent_id, sender_id);
+                let outcome = self.runtime_states.accept(key, state, Utc::now()).await;
+                log_accept(self.name(), outcome);
+            }
+            Ok(None) => debug!("EpisodeIngestStage: no mood to load"),
+            Err(e) => warn!("EpisodeIngestStage: mood read failed (continuing): {e}"),
+        }
+        self.mood_toward(agent_id, sender_id).await
+    }
+
+    /// The agent's held mood toward `sender_id`, decayed to now; `None` when
+    /// none is held or it has expired.
+    pub async fn mood_toward(
+        &self,
+        agent_id: &str,
+        sender_id: &str,
+    ) -> Option<RuntimeAffectSnapshot> {
+        self.runtime_states
+            .current(&RuntimeStateKey::new(agent_id, sender_id), Utc::now())
+            .await
+    }
 }
 
 #[async_trait]
@@ -428,6 +520,7 @@ impl PipelineStage for EpisodeIngestStage {
             // the sender's record when this is unset.
             display_name: display_name.as_deref(),
             is_group,
+            affect_shift: None,
         };
 
         match self.client.ingest(&ctx.agent_config.agent_id, &msg).await {
@@ -468,15 +561,32 @@ fn trusted_display_name(message: &Message) -> Option<String> {
 /// The reply has no message id of its own, so one is derived deterministically
 /// as `{inbound_id}:reply` — a retry of the same turn de-dupes instead of
 /// storing the reply twice. Ingest is best-effort.
+///
+/// The turn's [`AffectShift`], if a tool recorded one, travels with the reply
+/// and moves the agent's mood toward the conversation's counterpart.
 pub struct EpisodeReplyIngestStage {
     client: EpisodeClient,
+    runtime_states: Option<Arc<RuntimeStateCache>>,
 }
 
 impl EpisodeReplyIngestStage {
     pub fn new(base_url: &str, identity: Arc<dyn Auth>, credential_kind: CredentialKind) -> Self {
         Self {
             client: EpisodeClient::new(base_url, identity, credential_kind),
+            runtime_states: None,
         }
+    }
+
+    /// Hold the mood the reply's ingest returns in `inbound`'s state for the
+    /// message's sender, so a shift sent with this reply shows on the next turn
+    /// without waiting for the next inbound ingest.
+    ///
+    /// The server reads the reply's mood toward the same counterpart the
+    /// inbound message's does (the space's other participant, or the agent's
+    /// own row in a group), so it belongs under the same sender.
+    pub fn sharing_mood_with(mut self, inbound: &EpisodeIngestStage) -> Self {
+        self.runtime_states = Some(inbound.runtime_states.clone());
+        self
     }
 
     /// Formerly kept the reply's affect state as a fallback for senders the
@@ -529,10 +639,19 @@ impl PipelineStage for EpisodeReplyIngestStage {
             message_id: &reply_id,
             display_name: Some(&ctx.agent_config.name),
             is_group,
+            affect_shift: AffectShift::of_turn(ctx),
         };
 
         match self.client.ingest(&ctx.agent_config.agent_id, &msg).await {
-            Ok(_) => debug!("EpisodeReplyIngestStage: ingested reply {reply_id}"),
+            Ok(runtime_state) => {
+                debug!("EpisodeReplyIngestStage: ingested reply {reply_id}");
+                if let (Some(states), Some(state)) = (&self.runtime_states, runtime_state) {
+                    let outcome = states
+                        .accept(RuntimeStateKey::sender(ctx), state, Utc::now())
+                        .await;
+                    log_accept(self.name(), outcome);
+                }
+            }
             Err(e) => warn!("EpisodeReplyIngestStage: ingest failed (continuing): {e}"),
         }
         Ok(())
@@ -554,10 +673,14 @@ struct ProcessEpisodeRequest<'a> {
     is_group: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     skip_persona: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    affect_shift: Option<AffectShift>,
 }
 
+/// The `/process` response, and the mood route's: both carry the mood as
+/// `runtime_state`.
 #[derive(Deserialize)]
-struct ProcessEpisodeResponse {
+struct RuntimeStateResponse {
     runtime_state: Option<RuntimeStateEnvelope>,
 }
 
@@ -568,6 +691,7 @@ mod tests {
     use crate::config::AgentConfig;
     use crate::models::{Message, MessageType};
     use crate::persona::RuntimeAffectState;
+    use crate::tools::ToolContext;
 
     fn client(credential_kind: CredentialKind) -> EpisodeClient {
         EpisodeClient::new("https://x", Arc::new(StaticAuth::new("t")), credential_kind)
@@ -633,6 +757,7 @@ mod tests {
             message_id: "m1",
             display_name: None,
             is_group: false,
+            affect_shift: None,
         };
         let out = c.ingest("agent-1", &msg).await;
         server.await.unwrap();
@@ -825,6 +950,7 @@ mod tests {
             message_id: "m1",
             display_name: None,
             is_group: false,
+            affect_shift: None,
         };
         let err = c.ingest("agent-1", &msg).await.unwrap_err().to_string();
         assert!(err.contains("episodes.allow_insecure"), "got: {err}");
@@ -1058,6 +1184,7 @@ mod tests {
             display_name: None,
             is_group: false,
             skip_persona,
+            affect_shift: None,
         }
     }
 
@@ -1086,7 +1213,7 @@ mod tests {
 
     #[test]
     fn process_response_decodes_runtime_state_envelope() {
-        let response: ProcessEpisodeResponse = serde_json::from_str(
+        let response: RuntimeStateResponse = serde_json::from_str(
             r#"{
                 "message_processed": true,
                 "runtime_state": {
@@ -1288,8 +1415,173 @@ mod tests {
             r#"{"message_processed": true}"#,
             r#"{"runtime_state": null}"#,
         ] {
-            let response: ProcessEpisodeResponse = serde_json::from_str(body).unwrap();
+            let response: RuntimeStateResponse = serde_json::from_str(body).unwrap();
             assert!(response.runtime_state.is_none(), "{body}");
         }
+    }
+
+    /// Serve one response and hand back the request it answered, body included.
+    async fn capture_once(response: Vec<u8>) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            let header_end = loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                req.extend_from_slice(&buf[..n]);
+                if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break at + 4;
+                }
+                if n == 0 {
+                    return String::from_utf8_lossy(&req).into_owned();
+                }
+            };
+            let head = String::from_utf8_lossy(&req[..header_end]).to_ascii_lowercase();
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while req.len() < header_end + length {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            sock.write_all(&response).await.ok();
+            sock.shutdown().await.ok();
+            String::from_utf8_lossy(&req).into_owned()
+        });
+        (format!("http://{addr}"), server)
+    }
+
+    fn direct_ctx(reply: &str) -> Context {
+        let mut msg = Message::new("hello", "user-1", "space-1");
+        msg.id = "msg-1".into();
+        let cfg = Arc::new(AgentConfig {
+            agent_id: "agent-1".into(),
+            name: "Agent One".into(),
+            ..Default::default()
+        });
+        let mut ctx = Context::new(Arc::new(msg), cfg);
+        ctx.response = Some(reply.into());
+        ctx
+    }
+
+    #[test]
+    fn the_body_carries_an_affect_shift_only_when_there_is_one() {
+        let without = serde_json::to_value(req(None, false)).unwrap();
+        assert!(without.get("affect_shift").is_none());
+
+        let mut with = req(None, false);
+        with.affect_shift = Some(AffectShift::new(0.2, -0.1, 0.0));
+        let with = serde_json::to_value(with).unwrap();
+        assert_eq!(
+            with["affect_shift"],
+            serde_json::json!({"pleasure": 0.2, "arousal": -0.1, "dominance": 0.0})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recorded_shift_travels_with_the_reply_and_its_mood_is_held_for_the_sender() {
+        let (url, server) = capture_once(http_200(&envelope_body())).await;
+        let auth: Arc<dyn Auth> = Arc::new(StaticAuth::new("t"));
+        let inbound = EpisodeIngestStage::new(&url, auth.clone(), CredentialKind::EndUser)
+            .with_allow_insecure(true);
+        let reply = EpisodeReplyIngestStage::new(&url, auth, CredentialKind::EndUser)
+            .with_allow_insecure(true)
+            .sharing_mood_with(&inbound);
+
+        let mut ctx = direct_ctx("a reply");
+        let tc = ToolContext::default();
+        ctx.set(tc.clone());
+        AffectShift::new(0.2, 0.0, -0.1).record(&tc);
+        reply.process(&mut ctx).await.unwrap();
+
+        let request = server.await.unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["sender_id"], "agent-1");
+        assert_eq!(body["message_id"], "msg-1:reply");
+        assert_eq!(
+            body["affect_shift"],
+            serde_json::json!({"pleasure": 0.2, "arousal": 0.0, "dominance": -0.1})
+        );
+        let mood = inbound.mood_toward("agent-1", "user-1").await.unwrap();
+        assert_eq!(
+            mood.state_version, 3,
+            "the reply's mood is held for the inbound sender"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_without_a_shift_sends_none() {
+        let (url, server) = capture_once(http_200(b"")).await;
+        let reply = EpisodeReplyIngestStage::new(
+            &url,
+            Arc::new(StaticAuth::new("t")),
+            CredentialKind::EndUser,
+        )
+        .with_allow_insecure(true);
+        reply.process(&mut direct_ctx("a reply")).await.unwrap();
+        let request = server.await.unwrap();
+        assert!(!request.contains("affect_shift"));
+    }
+
+    #[tokio::test]
+    async fn the_mood_loaded_at_session_start_is_held_for_that_sender() {
+        let (url, server) = capture_once(http_200(&envelope_body())).await;
+        let stage = EpisodeIngestStage::new(
+            &url,
+            Arc::new(StaticAuth::new("t")),
+            CredentialKind::EndUser,
+        )
+        .with_allow_insecure(true);
+
+        let mood = stage.load_mood("agent-1", "user-1", "space-1", false).await;
+        assert_eq!(mood.map(|m| m.state_version), Some(3));
+        assert!(stage.mood_toward("agent-1", "user-1").await.is_some());
+        assert!(
+            stage.mood_toward("agent-1", "user-2").await.is_none(),
+            "no one else's mood"
+        );
+
+        let request = server.await.unwrap();
+        assert!(
+            request.starts_with("GET /v1/end-user/mood?magickspace_id=space-1&is_group=false "),
+            "{request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_mood_read_is_no_mood() {
+        let stage = EpisodeIngestStage::new(
+            "https://127.0.0.1:1",
+            Arc::new(StaticAuth::new("t")),
+            CredentialKind::EndUser,
+        );
+        assert!(
+            stage
+                .load_mood("agent-1", "user-1", "space-1", false)
+                .await
+                .is_none()
+        );
+
+        let service = EpisodeIngestStage::new(
+            "https://127.0.0.1:1",
+            Arc::new(StaticAuth::new("t")),
+            CredentialKind::ServiceUser,
+        );
+        assert!(
+            service
+                .load_mood("agent-1", "user-1", "space-1", false)
+                .await
+                .is_none()
+        );
     }
 }

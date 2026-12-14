@@ -1,3 +1,4 @@
+mod affect_shift;
 mod cache;
 mod client;
 pub mod local;
@@ -8,6 +9,7 @@ mod provider;
 mod runtime_state;
 mod stage;
 
+pub use affect_shift::{AffectShift, MAX_AFFECT_SHIFT};
 pub use client::MagickmindPersonaClient;
 pub use local::LocalPersonaProvider;
 pub use magickmind_agent_stage::MagickmindAgentPersonaStage;
