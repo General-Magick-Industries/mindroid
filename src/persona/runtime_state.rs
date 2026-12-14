@@ -157,6 +157,19 @@ impl RuntimeStateEnvelope {
 }
 
 impl RuntimeAffectSnapshot {
+    /// How far the mood points along a direction in PAD space, from -1 to 1:
+    /// its projection onto the direction's unit vector. A product maps each of
+    /// its feelings to a direction and reads this as that feeling's strength.
+    /// A zero direction is 0.
+    pub fn along(&self, pleasure: f64, arousal: f64, dominance: f64) -> f64 {
+        let norm = (pleasure * pleasure + arousal * arousal + dominance * dominance).sqrt();
+        if !norm.is_finite() || norm == 0.0 {
+            return 0.0;
+        }
+        ((self.pleasure * pleasure + self.arousal * arousal + self.dominance * dominance) / norm)
+            .clamp(-1.0, 1.0)
+    }
+
     pub(crate) fn prompt_instruction(&self) -> String {
         format!(
             "Current temporary affect (PAD): pleasure={:+.3}, arousal={:+.3}, \
@@ -249,6 +262,23 @@ mod tests {
         state.affect.arousal = f64::NAN;
         assert!(state.validate().is_err());
         assert!(state.decayed_at(state.computed_at).is_none());
+    }
+
+    #[test]
+    fn along_projects_the_mood_onto_a_direction() {
+        let mood = RuntimeAffectSnapshot {
+            pleasure: 0.6,
+            arousal: -0.6,
+            dominance: 0.0,
+            state_version: 1,
+        };
+        assert!((mood.along(1.0, 0.0, 0.0) - 0.6).abs() < 1e-12);
+        assert!((mood.along(-1.0, -1.0, 0.0)).abs() < 1e-12);
+        assert!(
+            (mood.along(0.0, -2.0, 0.0) - 0.6).abs() < 1e-12,
+            "the direction's length does not matter"
+        );
+        assert_eq!(mood.along(0.0, 0.0, 0.0), 0.0);
     }
 
     #[test]
