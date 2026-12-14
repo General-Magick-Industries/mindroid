@@ -322,7 +322,10 @@ Set the explicit type to silence the warning. Six behaviours change:
   active persona. If your config sets a `persona_id` that is not that persona,
   the personality changes. Make it the agent's active persona in MagickMind, or
   set `persona.type = "magickmind-prepared"` explicitly to keep the persona-keyed
-  route (authored trait values only). Do not drop `agent.agent_id` to get there:
+  route (authored trait values only). That escape needs a **service-user
+  credential** — the persona-keyed route rejects an end-user token — so under
+  `auth.type = "enduser"` there is no way to keep `persona_id`; make it the
+  agent's active persona instead. Do not drop `agent.agent_id` to get there:
   the Centrifugo transport builds its inbound channel from it, and it also drives
   the self-echo filter and the episode owner, so an agent without it receives
   nothing.

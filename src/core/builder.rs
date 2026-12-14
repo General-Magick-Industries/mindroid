@@ -763,17 +763,32 @@ fn magickmind_alias_warning(config: &MindroidConfig) -> Option<String> {
     // personality silently.
     let mut ignored = String::new();
     if config.persona.persona_id.is_some() {
-        ignored.push_str(
-            "; persona.persona_id is ignored on this route, which uses the agent's active \
-             persona. To keep persona_id, set persona.type = \"magickmind-prepared\" instead \
-             (authored trait values only)",
-        );
-        // Dropping agent_id would also reach the persona route, but the
-        // transport's inbound channel, the self-echo filter and the episode
-        // owner use it too.
-        if !config.agent.agent_id.is_empty() {
-            ignored
-                .push_str("; do not drop agent.agent_id to get there, as the transport needs it");
+        let is_end_user = crate::core::factory::credential_kind_from_config(config)
+            == crate::models::CredentialKind::EndUser;
+        if is_end_user {
+            // The persona-keyed "magickmind-prepared" route is the only one that
+            // honours persona_id, and it accepts a service-user credential only.
+            // Under end-user auth no config keeps persona_id, so do not point the
+            // reader at a type that would fail the prepare call on every message.
+            ignored.push_str(
+                "; persona.persona_id is ignored on this route, which uses the agent's active \
+                 persona. With auth.type = \"enduser\" there is no way to keep persona_id: the \
+                 persona-keyed \"magickmind-prepared\" route requires a service-user credential",
+            );
+        } else {
+            ignored.push_str(
+                "; persona.persona_id is ignored on this route, which uses the agent's active \
+                 persona. To keep persona_id, set persona.type = \"magickmind-prepared\" instead \
+                 (authored trait values only, and requires a service-user credential)",
+            );
+            // Dropping agent_id would also reach the persona route, but the
+            // transport's inbound channel, the self-echo filter and the episode
+            // owner use it too.
+            if !config.agent.agent_id.is_empty() {
+                ignored.push_str(
+                    "; do not drop agent.agent_id to get there, as the transport needs it",
+                );
+            }
         }
     }
     Some(format!(
@@ -1154,7 +1169,10 @@ mod tests {
             "nothing is ignored without a persona_id: {text}"
         );
 
-        // End-user auth takes the agent route with no agent id to drop.
+        // End-user auth takes the agent route with no agent id to drop. Its only
+        // persona_id-honouring alternative, "magickmind-prepared", needs a
+        // service-user credential, so the warning must NOT tell an end-user
+        // config to switch to it — that advice fails on every message.
         let mut enduser = magickmind_persona_config();
         enduser.auth.auth_type = Some("enduser".into());
         let text = warning(&enduser);
@@ -1163,8 +1181,12 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("set persona.type = \"magickmind-prepared\" instead"),
-            "{text}"
+            !text.contains("set persona.type = \"magickmind-prepared\" instead"),
+            "end-user auth cannot use the persona-keyed route; do not recommend it: {text}"
+        );
+        assert!(
+            text.contains("requires a service-user credential"),
+            "the warning must say why persona_id cannot be kept under end-user auth: {text}"
         );
         assert!(!text.contains("agent.agent_id"), "{text}");
 
