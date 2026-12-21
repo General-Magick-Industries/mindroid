@@ -7,6 +7,7 @@ pub mod mock;
 pub mod openai_realtime;
 pub mod provider;
 pub mod session;
+pub mod turn_watch;
 pub mod types;
 pub mod vad;
 
@@ -23,6 +24,7 @@ pub use gemini::{GeminiLiveConfig, GeminiLiveProvider};
 pub use openai_realtime::{OpenAiRealtimeConfig, OpenAiRealtimeProvider};
 pub use provider::OmniProvider;
 pub use session::{OmniSession, OmniSessionBuilder};
+pub use turn_watch::{HeardTurn, Listen, TurnWatch, TurnWatchProvider, TurnWatcher};
 pub use types::*;
 pub use vad::{VadDecision, VadState, VadStateMachine};
 

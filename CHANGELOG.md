@@ -10,6 +10,15 @@ listed under **Breaking Changes** with a migration note.
 
 ### Added
 
+- `omni::TurnWatchProvider` wraps any `OmniProvider` and hands each of the
+  person's turns to a `TurnWatcher` beside the live model, so the reply never
+  waits on it: a face to show, a mood shift, a safety flag. `TurnWatch::transcript()`
+  judges on each final transcript; `TurnWatch::audio()` judges when the person's
+  speech ends, with their latest audio as a WAV (`max_audio`, default 8 s), on a
+  provider that reports it (OpenAI realtime). A pause mid-sentence cancels the
+  pending `judge` and starts another over everything said so far; the first
+  verdict goes to `act`, and nothing more is judged until the model has replied.
+  `HeardTurn::recent` carries the last few turns (`with_recent`, default 6).
 - `CorpusTool::with_query_mode(QueryMode)` sends a retrieval mode with every
   corpus query; unset, the backend picks its own. `QueryMode::Naive` returns
   source passages only. The default graph modes put entity and relationship
