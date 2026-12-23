@@ -10,6 +10,15 @@ listed under **Breaking Changes** with a migration note.
 
 ### Added
 
+- `AffectShift` (feature `persona`): the agent's own mood shift for one reply,
+  at most ±0.3 on each PAD axis. A tool calls `AffectShift::record`, or a host
+  sets one on the `Context`, and `EpisodeReplyIngestStage` sends it with the
+  reply as `affect_shift`.
+- `EpisodeIngestStage::load_mood` reads the agent's mood when a session starts,
+  and `mood_toward` returns the held mood decayed to now.
+  `EpisodeReplyIngestStage::sharing_mood_with` holds the mood a reply's ingest
+  returns, so a shift shows on the next turn.
+- `RuntimeAffectSnapshot::along` projects the mood onto a direction in PAD space.
 - `CorpusTool::with_query_mode(QueryMode)` sends a retrieval mode with every
   corpus query; unset, the backend picks its own. `QueryMode::Naive` returns
   source passages only. The default graph modes put entity and relationship

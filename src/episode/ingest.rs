@@ -1,10 +1,16 @@
 use async_trait::async_trait;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::auth::Auth;
 use crate::config::IngestScope;
@@ -38,10 +44,13 @@ struct EpisodeClient {
     /// stored episode. Persona resolution runs per message and costs a lookup;
     /// opt out when the persona snapshot isn't needed.
     skip_persona: bool,
+    mood_not_found_logged: AtomicBool,
 }
 
 impl EpisodeClient {
     const HTTP_TIMEOUT_SECS: u64 = 10;
+    /// A session start waits on the mood read, so it gives up sooner than an ingest.
+    const MOOD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
     fn new(base_url: &str, identity: Arc<dyn Auth>, credential_kind: CredentialKind) -> Self {
         Self {
@@ -53,6 +62,7 @@ impl EpisodeClient {
             credential_kind,
             allow_insecure: false,
             skip_persona: false,
+            mood_not_found_logged: AtomicBool::new(false),
         }
     }
 
@@ -101,6 +111,7 @@ impl EpisodeClient {
         let resp = self
             .http
             .get(url)
+            .timeout(Self::MOOD_TIMEOUT)
             .headers(headers)
             .send()
             .await
@@ -110,6 +121,14 @@ impl EpisodeClient {
             })?;
         let status = resp.status();
         crate::core::net::note_auth_status(self.identity.as_ref(), status);
+        if status == reqwest::StatusCode::NOT_FOUND {
+            if !self.mood_not_found_logged.swap(true, Ordering::Relaxed) {
+                info!(
+                    "EpisodeClient: the server has no mood to read (404); continuing without one"
+                );
+            }
+            return Ok(None);
+        }
         if !status.is_success() {
             let text = crate::core::net::error_excerpt(&resp.text().await.unwrap_or_default());
             return Err(MindroidError::Api {
@@ -202,7 +221,7 @@ async fn read_runtime_state(resp: reqwest::Response) -> Option<RuntimeStateEnvel
             return None;
         }
     };
-    // An older Bifrost answered with an empty 2xx.
+    // An older server answered with an empty 2xx.
     if body.iter().all(u8::is_ascii_whitespace) {
         return None;
     }
@@ -236,9 +255,11 @@ async fn read_capped(
 
 const MAX_RUNTIME_STATES: usize = 256;
 
-/// Whose affect a held state is. Persona holds mood per agent and user, so
-/// each sender's state is kept apart and only ever expressed toward that
-/// sender: one conversation's mood never colours another user's replies.
+/// Which of the server's mood rows a held state is. In a direct conversation it
+/// is the agent's mood toward that sender, never expressed toward anyone else.
+/// A group has no single counterpart, so the server answers with the agent's own
+/// row, which all its groups share: `sender_id` is `None`. Versions count per
+/// row, so filing one row under another's key would make the newer look stale.
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 struct RuntimeStateKey {
     agent_id: String,
@@ -246,18 +267,19 @@ struct RuntimeStateKey {
 }
 
 impl RuntimeStateKey {
-    fn new(agent_id: &str, sender_id: &str) -> Self {
+    fn new(agent_id: &str, sender_id: &str, is_group: bool) -> Self {
         Self {
             agent_id: agent_id.to_string(),
-            sender_id: Some(sender_id.to_string()),
+            sender_id: (!is_group).then(|| sender_id.to_string()),
         }
     }
 
-    fn sender(ctx: &Context) -> Self {
-        Self {
-            agent_id: ctx.agent_config.agent_id.clone(),
-            sender_id: Some(ctx.message.sender_id.clone()),
-        }
+    fn of_turn(ctx: &Context) -> Self {
+        Self::new(
+            &ctx.agent_config.agent_id,
+            &ctx.message.sender_id,
+            ctx.message.channel_type == ChannelType::Group,
+        )
     }
 }
 
@@ -437,28 +459,34 @@ impl EpisodeIngestStage {
     }
 
     /// Put the agent's latest valid, locally decayed affect toward this
-    /// message's sender into the run-scoped pipeline context. With no state of
-    /// the sender's own, none is applied: another user's mood is never borrowed.
+    /// message's sender (its own in a group) into the run-scoped pipeline
+    /// context. With none held, none is applied: another user's mood is never
+    /// borrowed.
     ///
     /// `Context::reset_output` clears run-scoped extensions. Call this again
     /// after such a reset when ingest and persona execution use separate
     /// pipeline runs.
     pub async fn apply_runtime_state(&self, ctx: &mut Context) {
         let _ = ctx.take_ext::<RuntimeAffectSnapshot>();
-        let sender = RuntimeStateKey::sender(ctx);
-        match self.runtime_states.current(&sender, Utc::now()).await {
+        let key = RuntimeStateKey::of_turn(ctx);
+        match self.runtime_states.current(&key, Utc::now()).await {
             Some(affect) => ctx.set_ext(affect),
-            None if self.runtime_states.is_held(&sender).await => {
+            None if self.runtime_states.is_held(&key).await => {
                 debug!("EpisodeIngestStage: held runtime affect state has expired; none applied")
             }
             None => debug!("EpisodeIngestStage: no runtime affect state to apply"),
         }
     }
 
-    /// Read the agent's mood toward `sender_id` in this space where a session
-    /// starts, before any message has been ingested, and hold it like one an
-    /// ingest returned. End-user credentials only; best-effort, so a failure
-    /// reads as no mood.
+    /// Read the agent's mood in this space where a session starts, before any
+    /// message has been ingested, and hold it like one an ingest returned.
+    ///
+    /// The server picks the mood from the space: toward its other participant,
+    /// or the agent's own in a group. `agent_id` and `sender_id` only say whom
+    /// to hold it under, so they must match the messages that follow.
+    ///
+    /// End-user credentials only; best-effort, so a failure, or no answer
+    /// within 3 seconds, reads as no mood.
     pub async fn load_mood(
         &self,
         agent_id: &str,
@@ -468,25 +496,29 @@ impl EpisodeIngestStage {
     ) -> Option<RuntimeAffectSnapshot> {
         match self.client.mood(magickspace_id, is_group).await {
             Ok(Some(state)) => {
-                let key = RuntimeStateKey::new(agent_id, sender_id);
+                let key = RuntimeStateKey::new(agent_id, sender_id, is_group);
                 let outcome = self.runtime_states.accept(key, state, Utc::now()).await;
                 log_accept(self.name(), outcome);
             }
             Ok(None) => debug!("EpisodeIngestStage: no mood to load"),
             Err(e) => warn!("EpisodeIngestStage: mood read failed (continuing): {e}"),
         }
-        self.mood_toward(agent_id, sender_id).await
+        self.mood_toward(agent_id, sender_id, is_group).await
     }
 
-    /// The agent's held mood toward `sender_id`, decayed to now; `None` when
-    /// none is held or it has expired.
+    /// The agent's held mood toward `sender_id`, or its own in a group, decayed
+    /// to now; `None` when none is held or it has expired.
     pub async fn mood_toward(
         &self,
         agent_id: &str,
         sender_id: &str,
+        is_group: bool,
     ) -> Option<RuntimeAffectSnapshot> {
         self.runtime_states
-            .current(&RuntimeStateKey::new(agent_id, sender_id), Utc::now())
+            .current(
+                &RuntimeStateKey::new(agent_id, sender_id, is_group),
+                Utc::now(),
+            )
             .await
     }
 }
@@ -527,7 +559,7 @@ impl PipelineStage for EpisodeIngestStage {
             Ok(runtime_state) => {
                 debug!("EpisodeIngestStage: ingested inbound {}", ctx.message.id);
                 if let Some(state) = runtime_state {
-                    let key = RuntimeStateKey::sender(ctx);
+                    let key = RuntimeStateKey::of_turn(ctx);
                     let outcome = self.runtime_states.accept(key, state, Utc::now()).await;
                     log_accept(self.name(), outcome);
                 }
@@ -577,26 +609,22 @@ impl EpisodeReplyIngestStage {
         }
     }
 
-    /// Hold the mood the reply's ingest returns in `inbound`'s state for the
-    /// message's sender, so a shift sent with this reply shows on the next turn
-    /// without waiting for the next inbound ingest.
+    /// Hold the mood the reply's ingest returns in `inbound`'s state, so a shift
+    /// sent with this reply shows on the next turn without waiting for the next
+    /// inbound ingest.
     ///
-    /// The server reads the reply's mood toward the same counterpart the
-    /// inbound message's does (the space's other participant, or the agent's
-    /// own row in a group), so it belongs under the same sender.
+    /// The server answers a reply with the same mood as the message it replies
+    /// to: toward the space's other participant, or the agent's own in a group.
     pub fn sharing_mood_with(mut self, inbound: &EpisodeIngestStage) -> Self {
         self.runtime_states = Some(inbound.runtime_states.clone());
         self
     }
 
     /// Formerly kept the reply's affect state as a fallback for senders the
-    /// inbound stage held none for. The reply is ingested with the agent as its
-    /// sender, so that state is the agent's own row, which mixes every
-    /// conversation without a single counterpart; mood is now expressed only
-    /// toward the user it was felt with, and the reply's state is dropped.
-    #[deprecated(
-        note = "mood is per user; the reply's agent-wide state is no longer expressed, so this does nothing"
-    )]
+    /// inbound stage held none for, which could show one user the mood felt with
+    /// another. It now does nothing; [`Self::sharing_mood_with`] holds the
+    /// reply's mood under the conversation it belongs to.
+    #[deprecated(note = "does nothing; use `sharing_mood_with`")]
     pub fn with_runtime_state_of(self, _inbound: &EpisodeIngestStage) -> Self {
         self
     }
@@ -647,7 +675,7 @@ impl PipelineStage for EpisodeReplyIngestStage {
                 debug!("EpisodeReplyIngestStage: ingested reply {reply_id}");
                 if let (Some(states), Some(state)) = (&self.runtime_states, runtime_state) {
                     let outcome = states
-                        .accept(RuntimeStateKey::sender(ctx), state, Utc::now())
+                        .accept(RuntimeStateKey::of_turn(ctx), state, Utc::now())
                         .await;
                     log_accept(self.name(), outcome);
                 }
@@ -1390,7 +1418,7 @@ mod tests {
         assert!(matches!(
             stage
                 .runtime_states
-                .accept(RuntimeStateKey::sender(&ctx), runtime_state(1, then), then)
+                .accept(RuntimeStateKey::of_turn(&ctx), runtime_state(1, then), then)
                 .await,
             AcceptOutcome::Accepted
         ));
@@ -1512,7 +1540,10 @@ mod tests {
             body["affect_shift"],
             serde_json::json!({"pleasure": 0.2, "arousal": 0.0, "dominance": -0.1})
         );
-        let mood = inbound.mood_toward("agent-1", "user-1").await.unwrap();
+        let mood = inbound
+            .mood_toward("agent-1", "user-1", false)
+            .await
+            .unwrap();
         assert_eq!(
             mood.state_version, 3,
             "the reply's mood is held for the inbound sender"
@@ -1545,9 +1576,17 @@ mod tests {
 
         let mood = stage.load_mood("agent-1", "user-1", "space-1", false).await;
         assert_eq!(mood.map(|m| m.state_version), Some(3));
-        assert!(stage.mood_toward("agent-1", "user-1").await.is_some());
         assert!(
-            stage.mood_toward("agent-1", "user-2").await.is_none(),
+            stage
+                .mood_toward("agent-1", "user-1", false)
+                .await
+                .is_some()
+        );
+        assert!(
+            stage
+                .mood_toward("agent-1", "user-2", false)
+                .await
+                .is_none(),
             "no one else's mood"
         );
 
@@ -1556,6 +1595,58 @@ mod tests {
             request.starts_with("GET /v1/end-user/mood?magickspace_id=space-1&is_group=false "),
             "{request}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_group_reply_leaves_the_senders_direct_mood_alone() {
+        let (url, server) = capture_once(http_200(&envelope_body())).await;
+        let auth: Arc<dyn Auth> = Arc::new(StaticAuth::new("t"));
+        let inbound = EpisodeIngestStage::new(&url, auth.clone(), CredentialKind::EndUser);
+        let reply = EpisodeReplyIngestStage::new(&url, auth, CredentialKind::EndUser)
+            .with_allow_insecure(true)
+            .sharing_mood_with(&inbound);
+
+        let mut msg = Message::new("hello", "user-1", "group-1");
+        msg.channel_type = ChannelType::Group;
+        let mut ctx = Context::new(Arc::new(msg), direct_ctx("").agent_config.clone());
+        ctx.response = Some("a reply".into());
+        reply.process(&mut ctx).await.unwrap();
+        server.await.unwrap();
+
+        let version = |mood: Option<RuntimeAffectSnapshot>| mood.map(|m| m.state_version);
+        assert_eq!(
+            version(inbound.mood_toward("agent-1", "user-2", true).await),
+            Some(3),
+            "every group shares the agent's own mood"
+        );
+        assert_eq!(
+            version(inbound.mood_toward("agent-1", "user-1", false).await),
+            None
+        );
+
+        let now = Utc::now();
+        let direct = RuntimeStateKey::new("agent-1", "user-1", false);
+        assert!(matches!(
+            inbound
+                .runtime_states
+                .accept(direct, runtime_state(1, now), now)
+                .await,
+            AcceptOutcome::Accepted
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_server_without_the_mood_route_is_no_mood_and_no_error() {
+        let (url, server) = capture_once(
+            b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_vec(),
+        )
+        .await;
+        let mut c = client(CredentialKind::EndUser);
+        c.base_url = url;
+        c.allow_insecure = true;
+        assert!(c.mood("space-1", false).await.unwrap().is_none());
+        assert!(c.mood_not_found_logged.load(Ordering::Relaxed));
+        server.await.unwrap();
     }
 
     #[tokio::test]
