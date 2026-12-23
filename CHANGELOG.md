@@ -15,7 +15,9 @@ listed under **Breaking Changes** with a migration note.
   sets one on the `Context`, and `EpisodeReplyIngestStage` sends it with the
   reply as `affect_shift`.
 - `EpisodeIngestStage::load_mood` reads the agent's mood when a session starts,
-  and `mood_toward` returns the held mood decayed to now.
+  and `mood_toward` returns the held mood decayed to now, until its TTL ends;
+  `last_mood_toward` keeps fading it past that, for a session that need not
+  read it again.
   `EpisodeReplyIngestStage::sharing_mood_with` holds the mood a reply's ingest
   returns, so a shift shows on the next turn.
 - `RuntimeAffectSnapshot::along` projects the mood onto a direction in PAD space.

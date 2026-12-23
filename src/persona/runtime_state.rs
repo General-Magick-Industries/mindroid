@@ -118,11 +118,16 @@ impl RuntimeStateEnvelope {
     /// Expired state is not rendered. Until expiry, each axis decays from its
     /// stored value toward its own baseline with its own half-life.
     pub(crate) fn decayed_at(&self, at: DateTime<Utc>) -> Option<RuntimeAffectSnapshot> {
-        if self.validate().is_err() {
+        // Validated first: the expiry arithmetic overflows on an absurd TTL.
+        if self.validate().is_err() || self.is_expired_at(at) {
             return None;
         }
+        self.faded_at(at)
+    }
 
-        if self.is_expired_at(at) {
+    /// As [`Self::decayed_at`], past the TTL too.
+    pub(crate) fn faded_at(&self, at: DateTime<Utc>) -> Option<RuntimeAffectSnapshot> {
+        if self.validate().is_err() {
             return None;
         }
 

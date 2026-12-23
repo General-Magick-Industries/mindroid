@@ -349,6 +349,14 @@ impl RuntimeStateCache {
     ) -> Option<RuntimeAffectSnapshot> {
         self.states.read().await.get(sender)?.decayed_at(at)
     }
+
+    async fn last(
+        &self,
+        key: &RuntimeStateKey,
+        at: DateTime<Utc>,
+    ) -> Option<RuntimeAffectSnapshot> {
+        self.states.read().await.get(key)?.faded_at(at)
+    }
 }
 
 fn log_accept(stage: &str, outcome: AcceptOutcome) {
@@ -516,6 +524,27 @@ impl EpisodeIngestStage {
     ) -> Option<RuntimeAffectSnapshot> {
         self.runtime_states
             .current(
+                &RuntimeStateKey::new(agent_id, sender_id, is_group),
+                Utc::now(),
+            )
+            .await
+    }
+
+    /// As [`Self::mood_toward`], but the last one held however old, faded to now
+    /// by the server's own half-lives. The TTL says when the server may know
+    /// better, not when the mood ends, so a session that is the only one moving
+    /// this mood can follow it here without reading it again.
+    ///
+    /// It misses whatever moved the mood elsewhere since; call
+    /// [`Self::load_mood`] where that matters.
+    pub async fn last_mood_toward(
+        &self,
+        agent_id: &str,
+        sender_id: &str,
+        is_group: bool,
+    ) -> Option<RuntimeAffectSnapshot> {
+        self.runtime_states
+            .last(
                 &RuntimeStateKey::new(agent_id, sender_id, is_group),
                 Utc::now(),
             )
@@ -1595,6 +1624,40 @@ mod tests {
             request.starts_with("GET /v1/end-user/mood?magickspace_id=space-1&is_group=false "),
             "{request}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_last_mood_outlives_its_ttl_and_keeps_fading() {
+        let stage = EpisodeIngestStage::new(
+            "https://x",
+            Arc::new(StaticAuth::new("t")),
+            CredentialKind::EndUser,
+        );
+        assert!(
+            stage
+                .last_mood_toward("agent-1", "user-1", false)
+                .await
+                .is_none()
+        );
+        let then = Utc::now() - chrono::Duration::hours(1);
+        let mut state = runtime_state(4, then);
+        state.affect.pleasure = 0.8;
+        state.affect.baseline_pleasure = 0.2;
+        state.affect.pleasure_half_life_seconds = 3600;
+        let key = RuntimeStateKey::new("agent-1", "user-1", false);
+        stage.runtime_states.accept(key, state, then).await;
+
+        assert!(
+            stage
+                .mood_toward("agent-1", "user-1", false)
+                .await
+                .is_none()
+        );
+        let last = stage
+            .last_mood_toward("agent-1", "user-1", false)
+            .await
+            .unwrap();
+        assert!((last.pleasure - 0.5).abs() < 0.01, "{last:?}");
     }
 
     #[tokio::test]
