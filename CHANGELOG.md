@@ -20,6 +20,9 @@ listed under **Breaking Changes** with a migration note.
   read it again.
   `EpisodeReplyIngestStage::sharing_mood_with` holds the mood a reply's ingest
   returns, so a shift shows on the next turn.
+- `RuntimeAffectSnapshot::after` estimates the mood a shift leaves, so a host can
+  show it before the server answers. `AffectLimits` tunes it: `max_shift` (0.3)
+  and `reach` (0.8). `AffectShift::within` lowers the bound on what is sent.
 - `RuntimeAffectSnapshot::along` projects the mood onto a direction in PAD space.
 - `CorpusTool::with_query_mode(QueryMode)` sends a retrieval mode with every
   corpus query; unset, the backend picks its own. `QueryMode::Naive` returns
@@ -89,6 +92,10 @@ listed under **Breaking Changes** with a migration note.
   does the same for other participants' history turns.
 
 ### Breaking Changes
+
+- `RuntimeAffectSnapshot` has three new fields, `baseline_pleasure`,
+  `baseline_arousal` and `baseline_dominance`, and a `Default`. Migration: end a
+  literal with `..Default::default()`.
 
 #### 0. `OmniEvent` and `OmniConfig` grew for realtime providers
 

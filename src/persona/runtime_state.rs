@@ -1,6 +1,8 @@
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 
+use super::affect_shift::{AffectLimits, AffectShift};
+
 /// Longest validity a server may claim for one snapshot; keeps the TTL
 /// arithmetic in range and a forgotten agent from rendering week-old mood.
 const MAX_TTL_SECONDS: i64 = 7 * 24 * 3_600;
@@ -42,11 +44,15 @@ pub struct RuntimeAffectState {
 ///
 /// Persona stages read this extension and append a compact expression
 /// instruction to the stable persona prompt.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuntimeAffectSnapshot {
     pub pleasure: f64,
     pub arousal: f64,
     pub dominance: f64,
+    /// Where each axis rests, and fades back to.
+    pub baseline_pleasure: f64,
+    pub baseline_arousal: f64,
+    pub baseline_dominance: f64,
     pub state_version: i64,
 }
 
@@ -156,12 +162,31 @@ impl RuntimeStateEnvelope {
                 elapsed_seconds,
                 self.affect.dominance_half_life_seconds,
             ),
+            baseline_pleasure: self.affect.baseline_pleasure,
+            baseline_arousal: self.affect.baseline_arousal,
+            baseline_dominance: self.affect.baseline_dominance,
             state_version: self.state_version,
         })
     }
 }
 
 impl RuntimeAffectSnapshot {
+    /// The mood after `shift`, for showing it before the server answers with the
+    /// one it saved: the further an axis already is that way, the less it moves.
+    /// Replace it with the server's once that arrives, whose word it is.
+    pub fn after(&self, shift: AffectShift, limits: &AffectLimits) -> Self {
+        let shift = shift.within(limits.max_shift);
+        let axis = |current: f64, baseline: f64, shift: f64| {
+            (current + limits.soften(current, baseline, shift)).clamp(-1.0, 1.0)
+        };
+        Self {
+            pleasure: axis(self.pleasure, self.baseline_pleasure, shift.pleasure),
+            arousal: axis(self.arousal, self.baseline_arousal, shift.arousal),
+            dominance: axis(self.dominance, self.baseline_dominance, shift.dominance),
+            ..self.clone()
+        }
+    }
+
     /// How far the mood points along a direction in PAD space, from -1 to 1:
     /// its projection onto the direction's unit vector. A product maps each of
     /// its feelings to a direction and reads this as that feeling's strength.
@@ -270,12 +295,42 @@ mod tests {
     }
 
     #[test]
+    fn repeated_shifts_move_a_mood_less_and_less_and_one_back_counts_in_full() {
+        let limits = AffectLimits::default();
+        let sadder = AffectShift::new(-0.3, 0.0, 0.0);
+        let at = |pleasure, baseline_pleasure| RuntimeAffectSnapshot {
+            pleasure,
+            baseline_pleasure,
+            ..RuntimeAffectSnapshot::default()
+        };
+        for (from, baseline, to) in [
+            (0.0, 0.0, -0.3),
+            (-0.4, 0.0, -0.55),
+            (0.5, 0.0, 0.2),
+            (0.4, 0.4, 0.1),
+        ] {
+            let got = at(from, baseline).after(sadder, &limits).pleasure;
+            assert!((got - to).abs() < 1e-9, "{from} from {baseline}: {got}");
+        }
+        let pushed = (0..10).fold(at(0.0, 0.0), |mood, _| mood.after(sadder, &limits));
+        assert!((-0.8..-0.78).contains(&pushed.pleasure), "{pushed:?}");
+
+        let gentle = AffectLimits {
+            max_shift: 0.1,
+            reach: 0.5,
+        };
+        assert!((at(0.0, 0.0).after(sadder, &gentle).pleasure + 0.1).abs() < 1e-9);
+        assert_eq!(at(-0.5, 0.0).after(sadder, &gentle).pleasure, -0.5);
+    }
+
+    #[test]
     fn along_projects_the_mood_onto_a_direction() {
         let mood = RuntimeAffectSnapshot {
             pleasure: 0.6,
             arousal: -0.6,
             dominance: 0.0,
             state_version: 1,
+            ..Default::default()
         };
         assert!((mood.along(1.0, 0.0, 0.0) - 0.6).abs() < 1e-12);
         assert!((mood.along(-1.0, -1.0, 0.0)).abs() < 1e-12);
@@ -306,6 +361,7 @@ mod tests {
             arousal: -1e-9,
             dominance: -0.0004,
             state_version: 1,
+            ..Default::default()
         };
         assert!(!snapshot.prompt_instruction().contains("-0.000"));
     }

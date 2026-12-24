@@ -22,6 +22,42 @@ pub struct AffectShift {
     pub dominance: f64,
 }
 
+/// How far shifts move a mood, for [`RuntimeAffectSnapshot::after`](super::RuntimeAffectSnapshot::after).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AffectLimits {
+    /// Most one shift moves an axis, up to [`MAX_AFFECT_SHIFT`].
+    pub max_shift: f64,
+    /// How far repeated shifts the same way push an axis, as a fraction of the
+    /// way from its baseline to its limit.
+    pub reach: f64,
+}
+
+impl Default for AffectLimits {
+    fn default() -> Self {
+        Self {
+            max_shift: MAX_AFFECT_SHIFT,
+            reach: 0.8,
+        }
+    }
+}
+
+impl AffectLimits {
+    /// `shift` on one axis, scaled by the room left that way. One back toward
+    /// the baseline counts in full.
+    pub(super) fn soften(&self, current: f64, baseline: f64, shift: f64) -> f64 {
+        let offset = current - baseline;
+        if shift == 0.0 || offset * shift < 0.0 {
+            return shift;
+        }
+        let room = self.reach * (shift.signum() - baseline).abs();
+        if room > 0.0 {
+            shift * (1.0 - offset.abs() / room).max(0.0)
+        } else {
+            0.0
+        }
+    }
+}
+
 impl AffectShift {
     /// A shift clamped to ±[`MAX_AFFECT_SHIFT`] per axis; a non-finite axis is 0.
     pub fn new(pleasure: f64, arousal: f64, dominance: f64) -> Self {
@@ -37,6 +73,22 @@ impl AffectShift {
             arousal: bound(arousal),
             dominance: bound(dominance),
         }
+    }
+
+    /// This shift clamped to ±`max` per axis, for a host that wants smaller moves
+    /// than [`MAX_AFFECT_SHIFT`]. A larger `max` changes nothing: the server
+    /// refuses more.
+    pub fn within(self, max: f64) -> Self {
+        let max = if max.is_finite() {
+            max.abs()
+        } else {
+            MAX_AFFECT_SHIFT
+        };
+        Self::new(
+            self.pleasure.clamp(-max, max),
+            self.arousal.clamp(-max, max),
+            self.dominance.clamp(-max, max),
+        )
     }
 
     pub fn is_zero(&self) -> bool {
@@ -87,6 +139,14 @@ mod tests {
         let shift = AffectShift::new(0.5, -0.9, f64::NAN);
         assert_eq!(shift, AffectShift::new(0.3, -0.3, 0.0));
         assert_eq!(AffectShift::new(f64::INFINITY, 0.1, 0.0).pleasure, 0.0);
+    }
+
+    #[test]
+    fn a_host_can_lower_the_bound_but_not_raise_it() {
+        let shift = AffectShift::new(0.3, -0.3, 0.05);
+        assert_eq!(shift.within(0.1), AffectShift::new(0.1, -0.1, 0.05));
+        assert_eq!(shift.within(5.0), shift);
+        assert_eq!(shift.within(f64::NAN), shift);
     }
 
     #[test]

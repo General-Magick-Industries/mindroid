@@ -1456,6 +1456,7 @@ mod tests {
             arousal: 0.0,
             dominance: 0.0,
             state_version: 1,
+            ..Default::default()
         });
 
         stage.apply_runtime_state(&mut ctx).await;

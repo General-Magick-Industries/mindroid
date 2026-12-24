@@ -9,7 +9,7 @@ mod provider;
 mod runtime_state;
 mod stage;
 
-pub use affect_shift::{AffectShift, MAX_AFFECT_SHIFT};
+pub use affect_shift::{AffectLimits, AffectShift, MAX_AFFECT_SHIFT};
 pub use client::MagickmindPersonaClient;
 pub use local::LocalPersonaProvider;
 pub use magickmind_agent_stage::MagickmindAgentPersonaStage;
@@ -479,6 +479,7 @@ mod tests {
             arousal: -0.5,
             dominance: 0.75,
             state_version: 8,
+            ..Default::default()
         });
 
         let messages = assemble_llm_messages(&ctx, "You are Aria.", &[]);
