@@ -10,6 +10,20 @@ listed under **Breaking Changes** with a migration note.
 
 ### Added
 
+- `AffectShift` (feature `persona`): the agent's own mood shift for one reply,
+  at most ±0.3 on each PAD axis. A tool calls `AffectShift::record`, or a host
+  sets one on the `Context`, and `EpisodeReplyIngestStage` sends it with the
+  reply as `affect_shift`.
+- `EpisodeIngestStage::load_mood` reads the agent's mood when a session starts,
+  and `mood_toward` returns the held mood decayed to now, until its TTL ends;
+  `last_mood_toward` keeps fading it past that, for a session that need not
+  read it again.
+  `EpisodeReplyIngestStage::sharing_mood_with` holds the mood a reply's ingest
+  returns, so a shift shows on the next turn.
+- `RuntimeAffectSnapshot::after` estimates the mood a shift leaves, so a host can
+  show it before the server answers. `AffectLimits` tunes it: `max_shift` (0.3)
+  and `reach` (0.8). `AffectShift::within` lowers the bound on what is sent.
+- `RuntimeAffectSnapshot::along` projects the mood onto a direction in PAD space.
 - `CorpusTool::with_query_mode(QueryMode)` sends a retrieval mode with every
   corpus query; unset, the backend picks its own. `QueryMode::Naive` returns
   source passages only. The default graph modes put entity and relationship
@@ -78,6 +92,10 @@ listed under **Breaking Changes** with a migration note.
   does the same for other participants' history turns.
 
 ### Breaking Changes
+
+- `RuntimeAffectSnapshot` has three new fields, `baseline_pleasure`,
+  `baseline_arousal` and `baseline_dominance`, and a `Default`. Migration: end a
+  literal with `..Default::default()`.
 
 #### 0. `OmniEvent` and `OmniConfig` grew for realtime providers
 
