@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -97,6 +98,9 @@ struct ChatHistoryItem {
     message_type: String,
     #[serde(default, deserialize_with = "lenient_artifact_parts")]
     artifact_data: Vec<ContentPart>,
+    /// RFC 3339; read leniently, so an odd one costs only the time.
+    #[serde(default)]
+    create_at: Option<serde_json::Value>,
 }
 
 /// One malformed attachment must not fail the whole context response.
@@ -158,6 +162,10 @@ pub struct PreparedContext {
     /// The space's bound knowledge bases, unsanitized — see
     /// [`CorpusCatalogEntry`].
     pub corpora: Vec<CorpusCatalogEntry>,
+    /// When the newest message of the fetched history was sent; `None` without
+    /// history. [`TimeAwareContext`](super::time::TimeAwareContext) tells the
+    /// model.
+    pub last_message_at: Option<DateTime<Utc>>,
 }
 
 impl PreparedContext {
@@ -168,7 +176,11 @@ impl PreparedContext {
     /// prepared context unable to construct or test one.
     #[must_use]
     pub fn new(messages: Vec<LlmMessage>, corpora: Vec<CorpusCatalogEntry>) -> Self {
-        Self { messages, corpora }
+        Self {
+            messages,
+            corpora,
+            last_message_at: None,
+        }
     }
 
     /// Append the agent's own reply, escaped as a fetch replays an untyped one.
@@ -604,21 +616,18 @@ impl MagickmindContext {
     }
 }
 
-#[async_trait]
-impl ContextProvider for MagickmindContext {
-    fn name(&self) -> &str {
-        "MagickmindContext"
-    }
-
-    async fn fetch(&self, message: &crate::models::Message) -> Result<Vec<LlmMessage>> {
+impl MagickmindContext {
+    /// The context for `message`; empty when it names no conversation.
+    pub(super) async fn prepare(
+        &self,
+        message: &crate::models::Message,
+    ) -> Result<PreparedContext> {
         let magickspace_id = message.conversation_id();
         if magickspace_id.is_empty() {
             debug!("MagickmindContext: no channel_id, skipping");
-            return Ok(Vec::new());
+            return Ok(PreparedContext::new(Vec::new(), Vec::new()));
         }
-
-        Ok(self
-            .client
+        self.client
             .prepare_context(
                 magickspace_id,
                 &message.sender_id,
@@ -626,8 +635,18 @@ impl ContextProvider for MagickmindContext {
                 &self.config,
                 self.exclude_self_id.as_deref(),
             )
-            .await?
-            .messages)
+            .await
+    }
+}
+
+#[async_trait]
+impl ContextProvider for MagickmindContext {
+    fn name(&self) -> &str {
+        "MagickmindContext"
+    }
+
+    async fn fetch(&self, message: &crate::models::Message) -> Result<Vec<LlmMessage>> {
+        Ok(self.prepare(message).await?.messages)
     }
 }
 
@@ -833,11 +852,16 @@ fn fold_strings(value: &mut serde_json::Value) {
     }
 }
 
+fn sent_at(item: &ChatHistoryItem) -> Option<DateTime<Utc>> {
+    item.create_at.as_ref()?.as_str()?.parse().ok()
+}
+
 fn convert_context_response(
     mut resp: PrepareContextResponse,
     self_id: Option<&str>,
     include_corpus_catalog: bool,
 ) -> PreparedContext {
+    let last_message_at = resp.chat_history.iter().filter_map(sent_at).max();
     // An id-less entry cannot be queried, so it is dropped once, up front —
     // filtering at render time only would desync the block from the exposed
     // catalog.
@@ -1018,6 +1042,7 @@ fn convert_context_response(
     PreparedContext {
         messages,
         corpora: resp.corpora,
+        last_message_at,
     }
 }
 
@@ -1425,6 +1450,7 @@ mod tests {
         let mut cached = PreparedContext {
             messages: Vec::new(),
             corpora: Vec::new(),
+            last_message_at: None,
         };
         cached.push_agent_reply(quoted);
 
@@ -1481,6 +1507,7 @@ mod tests {
         let mut cached = PreparedContext {
             messages: Vec::new(),
             corpora: Vec::new(),
+            last_message_at: None,
         };
         cached.push_agent_reply(&"&".repeat(64 * 1024));
 
@@ -1872,6 +1899,28 @@ mod tests {
         .unwrap();
         server.await.unwrap();
         prepared
+    }
+
+    /// It is the message before the one being answered, not that one.
+    #[tokio::test]
+    async fn the_last_message_is_dated_after_the_inbound_turn_is_dropped() {
+        let reply = serde_json::json!({"chat_history": [
+            {"id": "m3", "sent_by_user_id": "u1", "content": "look", "create_at": "2026-12-25T09:00:00Z"},
+            {"id": "m2", "sent_by_user_id": "a1", "content": "Bye.", "create_at": "2026-12-24T09:00:00Z"},
+            {"id": "m1", "sent_by_user_id": "u1", "content": "bye", "create_at": 7},
+        ]});
+        let prepared = prepared_from(reply, false).await;
+        assert_eq!(
+            prepared.last_message_at,
+            Some("2026-12-24T09:00:00Z".parse().unwrap())
+        );
+        assert!(
+            prepared
+                .messages
+                .iter()
+                .all(|m| m.role != crate::Role::System),
+            "the fetch itself tells the model nothing"
+        );
     }
 
     /// A refresh taken mid-turn caches history for the next turn, so the

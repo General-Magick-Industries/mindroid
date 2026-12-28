@@ -70,6 +70,7 @@ pub use core::agent_loop::{
     AgentLoop, CapAnswered, Continue, ControlResponse, DEFAULT_LOOP_ITERATIONS, GatePass,
     LoopOutcome, Refused, StopReason,
 };
+pub use core::clock::time_note;
 pub use core::content::{ArtifactReference, ContentPart, ContentSource};
 pub use core::context::Context;
 pub use core::coordinator::{CoordinatorPermit, PerKey, SessionCoordinator};

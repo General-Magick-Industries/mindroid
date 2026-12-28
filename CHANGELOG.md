@@ -10,6 +10,10 @@ listed under **Breaking Changes** with a migration note.
 
 ### Added
 
+- `TimeAwareContext` (feature `llm-hosted`): an opt-in adaptor around
+  `MagickmindContext` that tells the model the time and how long ago the last
+  message was sent. Nothing changes without it. A host that builds its own prompt
+  can call `time_note` with the new `PreparedContext::last_message_at`.
 - `AffectShift` (feature `persona`): the agent's own mood shift for one reply,
   at most ±0.3 on each PAD axis. A tool calls `AffectShift::record`, or a host
   sets one on the `Context`, and `EpisodeReplyIngestStage` sends it with the

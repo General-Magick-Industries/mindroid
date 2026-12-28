@@ -63,20 +63,6 @@ const TRANSCRIBE_WAIT: Duration = Duration::from_secs(30);
 /// treated as the user returning, not a natural pause, and is noted to the model.
 const RESUME_GAP_SECS: i64 = 90;
 
-/// A coarse, human-readable elapsed time for the resumed-session note.
-fn humanize_gap(gap: chrono::Duration) -> String {
-    let mins = gap.num_minutes();
-    if mins < 60 {
-        format!("{} minute{}", mins.max(1), if mins == 1 { "" } else { "s" })
-    } else if mins < 60 * 24 {
-        let h = mins / 60;
-        format!("{h} hour{}", if h == 1 { "" } else { "s" })
-    } else {
-        let d = mins / (60 * 24);
-        format!("{d} day{}", if d == 1 { "" } else { "s" })
-    }
-}
-
 /// Rolling buffer of mic audio; slices one utterance out between the provider's
 /// speech-start and speech-stop signals. Mic chunks are assumed PCM16.
 struct UtteranceCapture {
@@ -258,7 +244,7 @@ impl OmniSession {
              ended about {} ago. This is a new session: greet the user as returning, \
              and do not continue a sentence or task from the previous one unless they \
              raise it.",
-            humanize_gap(gap)
+            crate::core::clock::humanize_gap(gap)
         );
         match &mut self.config.system_prompt {
             Some(p) => {
